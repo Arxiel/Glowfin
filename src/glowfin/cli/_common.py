@@ -156,6 +156,64 @@ def complete_repo(incomplete: str) -> list[tuple[str, str]]:
     ]
 
 
+# --- output files ---------------------------------------------------------------------------
+
+
+def prepare_outputs(*paths: Path) -> list[Path]:
+    """Prepare folders before spending time or LLM tokens on a result we can't save.
+
+    Returns the paths to write to, with ``~`` expanded: shells leave it in ``--out=~/file``.
+    """
+    outs = []
+    for path in paths:
+        try:
+            outs.append(path.expanduser())
+        except RuntimeError:
+            err.print(
+                f"[red]Can't write {escape(str(path))}: its home folder can't be found.[/red]",
+                soft_wrap=True,
+            )
+            raise typer.Exit(1) from None
+
+    # Check the whole set before mkdir can turn another output into a folder.
+    if len(outs) > 1:
+        destinations = {Path(os.path.realpath(out)): out for out in outs}
+        for path, child in destinations.items():
+            for parent in path.parents:
+                if parent not in destinations:
+                    continue
+                folder = destinations[parent]
+                err.print(
+                    f"[red]Can't write {escape(str(child))}: {escape(str(folder))} "
+                    "is also an output file, not a folder.[/red]",
+                    soft_wrap=True,
+                )
+                raise typer.Exit(1)
+
+    for out in outs:
+        reason = None
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            # An existing file may be writable even where new ones can't be made.
+            if out.is_dir():
+                reason = "the output is a folder"
+            elif out.exists():
+                if not os.access(out, os.W_OK):
+                    reason = "the file isn't writable"
+            elif not os.access(out.parent, os.W_OK | os.X_OK):
+                reason = "the folder isn't writable"
+        except (FileExistsError, NotADirectoryError):
+            reason = "part of that path is a file, not a folder"
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
+        if reason:
+            err.print(
+                f"[red]Can't write {escape(str(out))}: {escape(reason)}.[/red]", soft_wrap=True
+            )
+            raise typer.Exit(1)
+    return outs
+
+
 # --- printing -------------------------------------------------------------------------------
 
 
