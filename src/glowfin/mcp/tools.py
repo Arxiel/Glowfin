@@ -811,12 +811,13 @@ def _ranked_definitions(symbols: SymbolTable, name: str) -> list[DefRow]:
     before tests, then the shortest paths."""
     from glowfin.retrieval.router import is_test_path
 
-    wanted = name.rsplit(".", 1)[-1].lower()
+    dotted = name.replace("::", ".")
+    wanted = dotted.rsplit(".", 1)[-1].lower()
     found = {(d.file, d.start): d for d in symbols.lookup(name)}
     return sorted(
         found.values(),
         key=lambda d: (
-            d.qualified_name.lower() != name.lower(),
+            d.qualified_name.lower() != dotted.lower(),
             d.name.lower() != wanted,
             is_test_path(d.file),
             len(d.file),
@@ -827,7 +828,7 @@ def _ranked_definitions(symbols: SymbolTable, name: str) -> list[DefRow]:
 
 
 def _similar_names(symbols: SymbolTable, name: str, limit: int = 8) -> list[str]:
-    wanted = name.rsplit(".", 1)[-1].lower()
+    wanted = name.replace("::", ".").rsplit(".", 1)[-1].lower()
     if len(wanted) < 3:
         return []
     names = {

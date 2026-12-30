@@ -53,6 +53,7 @@ _GRAMMAR_MODULES: dict[str, tuple[str, str]] = {
     "ocaml": ("tree_sitter_ocaml", "language_ocaml"),
     "ocaml_interface": ("tree_sitter_ocaml", "language_ocaml_interface"),
     "dart": ("tree_sitter_dart", "language"),
+    "perl": ("tree_sitter_perl", "language"),
     "lua": ("tree_sitter_lua", "language"),
     "solidity": ("tree_sitter_solidity", "language"),
 }
@@ -196,6 +197,12 @@ _DEFINITION_TYPES: dict[str, dict[str, str]] = {
         "constant_constructor_signature": "constructor",
         "redirecting_factory_constructor_signature": "constructor",
     },
+    "perl": {
+        "package_statement": "module",
+        "class_statement": "class",
+        "subroutine_declaration_statement": "function",
+        "method_declaration_statement": "function",
+    },
     "lua": {"function_declaration": "function"},
     "solidity": {
         "contract_declaration": "class",
@@ -244,6 +251,12 @@ _CALL_TYPES: dict[str, set[str]] = {
         "cascade_section",
         "initializer_list_entry",
         "redirection",
+    },
+    "perl": {
+        "function_call_expression",
+        "method_call_expression",
+        "func1op_call_expression",
+        "ambiguous_function_call_expression",  # `helper $x;` — a call without parentheses
     },
     "lua": {"function_call"},
     "solidity": {"call_expression", "emit_statement", "revert_statement", "modifier_invocation"},
@@ -380,6 +393,7 @@ class _Extractor:
         self.call_types = _CALL_TYPES.get(grammar, set())
         self.references: list[Reference] = []
         self.imports: list[Import] = []
+        self._current_package = ""  # Perl: the last `package Name;` statement seen
 
     def run(self, root: Node) -> ParsedFile:
         definitions = self._collect(root, parent=None)
@@ -448,6 +462,9 @@ class _Extractor:
 
     # --- traversal ------------------------------------------------------------------------
     def _collect(self, node: Node, parent: Definition | None) -> list[Definition]:
+        # Perl: `package Name;` applies to the rest of the block holding it, so the
+        # current package is restored when this block's collection ends.
+        package = self._current_package if self.grammar == "perl" else ""
         found: list[Definition] = []
         children = node.named_children
         i = 0
@@ -504,6 +521,8 @@ class _Extractor:
                 self._import(child)
             found.extend(self._collect(child, parent))
             i += 1
+        if self.grammar == "perl":
+            self._current_package = package
         return found
 
     def _definition(self, node: Node, parent: Definition | None) -> tuple[Definition, Node] | None:
@@ -570,6 +589,33 @@ class _Extractor:
 
         if node.type == "method_declaration" and self.grammar == "go":
             definition.parent = self._go_receiver(node)  # `func (c *Command) Run()`: Command.Run
+        if self.grammar == "perl" and node.type in {"package_statement", "class_statement"}:
+            # One separator everywhere: `Zoo::Dog` here, `Zoo.Dog` in a call qualifier.
+            # Stored as name `Dog` in parent `Zoo`, so `Zoo::Dog` is searchable.
+            full = definition.name.replace("::", ".")
+            if node.type == "package_statement" and not any(
+                c.type == "block" for c in node.named_children
+            ):
+                # `package Foo;` applies to the subs that follow it in the file; the
+                # block form (`package Foo { ... }`) holds its subs as children instead.
+                self._current_package = full
+            if "." in full:
+                prefix, _, last = full.rpartition(".")
+                definition.name = last
+                definition.parent = f"{definition.parent}.{prefix}" if definition.parent else prefix
+            else:
+                definition.name = full
+        elif self.grammar == "perl" and node.type in {
+            "subroutine_declaration_statement",
+            "method_declaration_statement",
+        }:
+            qualified = definition.name.split("::")
+            if len(qualified) > 1:  # `sub Zoo::Dog::greet { ... }`
+                definition.name = qualified[-1]
+                owner = ".".join(qualified[:-1])
+                definition.parent = f"{definition.parent}.{owner}" if definition.parent else owner
+            elif parent is None and self._current_package:
+                definition.parent = self._current_package  # a sub in the file's current package
         return definition, node
 
     def _ocaml_definition(
@@ -1057,7 +1103,12 @@ class _Extractor:
                 ):
                     qualifier = self._text(inner_receiver)
             return name, _WS_RE.sub("", qualifier)[:80]
-        if callee is call:  # name/object stored as fields on the call (Java, PHP, Ruby)
+        if call.type == "method_call_expression" and self.grammar == "perl":
+            # Perl: `$obj->greet(...)`, `Foo->new`. The invocant is the qualifier; symbols
+            # linking decides whether it names a known package (see storage/symbols).
+            name = self._text(call.child_by_field_name("method"))
+            qualifier = self._text(call.child_by_field_name("invocant")).replace("::", ".")
+        elif callee is call:  # name/object stored as fields on the call (Java, PHP, Ruby)
             name_node = call.child_by_field_name("name") or call.child_by_field_name("method")
             obj = (
                 call.child_by_field_name("object")
