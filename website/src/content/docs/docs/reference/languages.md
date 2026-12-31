@@ -35,6 +35,7 @@ extensions are skipped.
 | Perl | `perl` | `.pl`, `.pm` |
 | Lua | `lua` | `.lua` |
 | Solidity | `solidity` | `.sol` |
+| Zig | `zig` | `.zig` |
 
 Documentation, configuration and build files:
 
