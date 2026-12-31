@@ -57,6 +57,7 @@ _GRAMMAR_MODULES: dict[str, tuple[str, str]] = {
     "julia": ("tree_sitter_julia", "language"),
     "lua": ("tree_sitter_lua", "language"),
     "solidity": ("tree_sitter_solidity", "language"),
+    "scala": ("tree_sitter_scala", "language"),
     "zig": ("tree_sitter_zig", "language"),
 }
 
@@ -239,6 +240,17 @@ _DEFINITION_TYPES: dict[str, dict[str, str]] = {
         "constructor_definition": "constructor",
         "fallback_receive_definition": "function",
     },
+    "scala": {
+        "class_definition": "class",
+        "object_definition": "class",
+        "given_definition": "class",
+        "trait_definition": "trait",
+        "enum_definition": "enum",
+        "type_definition": "type",
+        "package_object": "module",
+        "function_definition": "function",
+        "function_declaration": "function",
+    },
     "zig": {"function_declaration": "function"},
 }
 
@@ -283,6 +295,7 @@ _CALL_TYPES: dict[str, set[str]] = {
     "julia": {"call_expression"},
     "lua": {"function_call"},
     "solidity": {"call_expression", "emit_statement", "revert_statement", "modifier_invocation"},
+    "scala": {"call_expression", "instance_expression", "infix_expression"},
     "zig": {"call_expression"},
 }
 
@@ -290,7 +303,7 @@ _CALL_TYPES: dict[str, set[str]] = {
 CONTAINER_KINDS = frozenset(
     {"class", "struct", "interface", "impl", "trait", "type", "enum", "module", "namespace"}
 )
-_CLASS_LIKE_KINDS = {"class", "struct", "interface", "impl", "trait"}
+_CLASS_LIKE_KINDS = {"class", "struct", "interface", "impl", "trait", "enum"}
 # Siblings directly above a definition that belong to it (doc comments, attributes).
 _ATTACHED_TYPES = {"comment", "line_comment", "block_comment", "attribute_item", "decorator"}
 
@@ -355,6 +368,8 @@ class ParsedFile:
     # Names declared at the top level outside any definition (constants, variables, macros), as
     # (line, name): they name the module code that holds them.
     module_names: list[tuple[int, str]] = field(default_factory=list)
+    # The packages the file declares (Scala, whose folders needn't match them).
+    packages: list[str] = field(default_factory=list)
     # Index the lines between definitions too (module code, text before the first heading).
     # Off for notebooks, where those lines are cell outputs and JSON metadata.
     index_gaps: bool = True
@@ -438,6 +453,7 @@ class _Extractor:
             self.references,
             self.imports,
             module_names=self._module_names(root),
+            packages=self._scala_packages(root) if self.grammar == "scala" else [],
         )
 
     def _module_names(self, root: Node) -> list[tuple[int, str]]:
@@ -609,6 +625,11 @@ class _Extractor:
                 for c in node.named_children
             ):
                 kind = "constructor"
+        if self.grammar == "scala":
+            if name is None:
+                return None  # `given Ordering[Foo] with ...`: only its methods have names
+            if name == "this":
+                kind = "constructor"  # `def this(...)`
         if (
             self.grammar == "zig"
             and parent is not None
@@ -638,7 +659,16 @@ class _Extractor:
             kind,
             parent,
         )
-
+        if self.grammar == "scala":
+            # Code laid out by indentation ends where the next code starts, blank lines and the
+            # comments above that code included.
+            end = node.end_byte
+            leaf: Node | None = _last_leaf(node)
+            while leaf is not None and _comment_outside(leaf, node):
+                end = leaf.start_byte
+                leaf = leaf.prev_sibling
+            written = self.source[node.start_byte : end].rstrip()
+            definition.end_line = node.start_point[0] + written.count(b"\n") + 1
         if node.type == "method_declaration" and self.grammar == "go":
             definition.parent = self._go_receiver(node)  # `func (c *Command) Run()`: Command.Run
         if self.grammar == "perl" and node.type in {"package_statement", "class_statement"}:
@@ -923,7 +953,7 @@ class _Extractor:
             outer = outer.parent
         start = outer.start_point[0]
         doc_lines: list[str] = []
-        sibling = outer.prev_named_sibling
+        sibling = self._above(outer, outer)
         expected = start - 1
         while sibling is not None and (
             sibling.type in _ATTACHED_TYPES
@@ -945,7 +975,7 @@ class _Extractor:
                 doc_lines.insert(0, self._text(sibling).rstrip())
             start = sibling.start_point[0]
             expected = start - 1
-            sibling = sibling.prev_named_sibling
+            sibling = self._above(sibling, outer)
         docstring = self._python_docstring(inner) if self.grammar == "python" else ""
         if not docstring:
             docstring = "\n".join(line for line in doc_lines if not line.startswith("#["))
@@ -959,6 +989,18 @@ class _Extractor:
             parent=parent.qualified_name if parent else "",
             code_line=outer.start_point[0] + 1,
         )
+
+    def _above(self, node: Node, definition: Node) -> Node | None:
+        """What comes before ``node``, which is ``definition`` or a comment above it. In Scala code
+        without braces, the comments above a definition are inside the one before it."""
+        sibling = node.prev_named_sibling
+        if self.grammar != "scala" or sibling is None:
+            return sibling
+        if sibling.type in _ATTACHED_TYPES:
+            inside = sibling.parent != definition.parent
+            return None if inside and not _comment_outside(sibling, definition) else sibling
+        last = _last_leaf(sibling)
+        return last if _comment_outside(last, definition) else None
 
     # --- names, signatures, docs ----------------------------------------------------------
 
@@ -1170,6 +1212,8 @@ class _Extractor:
             return self._dart_reference(node)
         if self.grammar == "solidity":
             return self._solidity_reference(node)
+        if self.grammar == "scala":
+            return self._scala_reference(node)
         callee: Node | None
         if node.type == "message_expression":  # Objective-C: `[receiver doThing:value]`
             callee = node
@@ -1244,6 +1288,42 @@ class _Extractor:
                 ):
                     return self._text(n.child_by_field_name("type"))
         return name
+
+    def _scala_reference(self, node: Node) -> None:
+        """``f(x)``, ``a.f[Int](x)``, ``new Foo[Int](x)`` and ``xs foreach f``."""
+        name_node: Node | None
+        qualifier_node: Node | None = None
+        if node.type == "infix_expression":
+            name_node = node.child_by_field_name("operator")
+            qualifier_node = node.child_by_field_name("left")
+        elif node.type == "instance_expression":
+            # The first child is the type, or the body of `new { ... }`.
+            name_node = node.named_children[0] if node.named_children else None
+            while name_node is not None and name_node.type in {
+                "compound_type",  # Foo with Bar
+                "applied_constructor_type",  # Foo(x), before a `with`
+                "generic_type",  # Foo[Int]
+            }:
+                name_node = name_node.named_children[0]
+            if name_node is not None and name_node.type == "stable_type_identifier":  # a.b.Foo
+                qualifier_node, name_node = (
+                    name_node.named_children[0],
+                    name_node.named_children[-1],
+                )
+        else:
+            name_node = node.child_by_field_name("function")
+            if name_node is not None and name_node.type == "generic_function":
+                name_node = name_node.child_by_field_name("function")
+            if name_node is not None and name_node.type == "field_expression":
+                qualifier_node = name_node.child_by_field_name("value")
+                name_node = name_node.child_by_field_name("field")
+        if name_node is None or name_node.type not in {"identifier", "type_identifier"}:
+            return  # an operator, or a call on a call's result: `fold(0)(f)`
+        name = self._text(name_node)
+        if name in {"this", "super"} or not _IDENT_RE.fullmatch(name):
+            return
+        qualifier = _WS_RE.sub("", self._text(qualifier_node))[:80]
+        self.references.append(Reference(name, qualifier, name_node.start_point[0] + 1))
 
     def _zig_local_std(self, call: Node, qualifier: str) -> bool:
         """Whether ``list`` in ``list.append()`` is a variable or parameter from the standard
@@ -1619,6 +1699,8 @@ class _Extractor:
             module, _, name = text.rpartition(".")
             if name and name != "*":
                 self.imports.append(Import(name, module, name))
+        elif self.grammar == "scala":
+            self._scala_import(node)
         elif self.grammar == "dart" and node.type == "part_directive":
             uri = next((c for c in node.named_children if c.type == "uri"), None)
             module = self._text(uri).strip("'\"")
@@ -1681,6 +1763,66 @@ class _Extractor:
                 original = self._text(item)
                 self.imports.append(Import(original.split(".")[-1], module, original))
 
+    def _scala_packages(self, node: Node, outer: str = "") -> list[str]:
+        """The full name of each package declared in ``node``. `package a` followed by `package b`,
+        or holding it, gives `a` and `a.b`, and so does `package object b` in `a`."""
+        packages: list[str] = []
+        for child in node.named_children:
+            if child.type not in {"package_clause", "package_object"}:
+                continue
+            name = _WS_RE.sub("", self._text(child.child_by_field_name("name")))
+            package = f"{outer}.{name}" if outer else name
+            packages.append(package)
+            if child.type == "package_clause":
+                body = child.child_by_field_name("body")
+                if body is None:
+                    outer = package  # holds the rest of the file
+                else:
+                    packages += self._scala_packages(body, package)
+        return packages
+
+    def _scala_import(self, node: Node) -> None:
+        """``import a.b.Foo, c.{D, E => F}``. Wildcards and givens name nothing, so they're left
+        out."""
+        path: list[str] = []
+        names: list[tuple[str, str]] = []  # (local name, original name)
+
+        def add() -> None:
+            if path and not names:  # `a.b.Foo`: the last part is the name
+                names.append((path[-1], path.pop()))
+            if path[:1] == ["_root_"]:
+                del path[0]
+            # `Shape.parse`: a member of an object in scope, whose package isn't written.
+            if path and not path[0][:1].isupper():
+                module = ".".join(path)
+                self.imports.extend(
+                    Import(name, module, original)
+                    for name, original in names
+                    if name not in {"_", "*"}
+                )
+
+        for child in node.children:
+            if child.type == ",":
+                add()
+                path, names = [], []
+            elif child.type in {"identifier", "operator_identifier"}:
+                path.append(self._text(child))
+            elif child.type in {
+                "namespace_selectors",
+                "namespace_wildcard",
+                "as_renamed_identifier",
+            }:
+                items = child.named_children if child.type == "namespace_selectors" else [child]
+                for item in items:
+                    original = item.child_by_field_name("name") or item
+                    alias = item.child_by_field_name("alias") or item
+                    if original.type == "identifier" or item.type == "namespace_wildcard":
+                        names.append((self._text(alias), self._text(original)))
+                names = names or [("_", "_")]  # only givens: the path is still a module
+            elif child.is_named and "comment" not in child.type:  # `a.b.given Foo`
+                names.append(("_", "_"))
+        add()
+
     def _js_import(self, node: Node) -> None:
         source = node.child_by_field_name("source")
         if source is None:
@@ -1708,6 +1850,22 @@ class _Extractor:
         if node is None:
             return ""
         return self.source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _last_leaf(node: Node) -> Node:
+    """The last thing written in ``node``: a comment, or a token such as a closing brace."""
+    while node.type not in _ATTACHED_TYPES and node.child_count:
+        last = node.child(node.child_count - 1)
+        if last is None:
+            break
+        node = last
+    return node
+
+
+def _comment_outside(node: Node, definition: Node) -> bool:
+    """Whether ``node`` is a comment indented no deeper than ``definition``, so not part of its
+    body, wherever the grammar puts it."""
+    return node.type in _ATTACHED_TYPES and node.start_point[1] <= definition.start_point[1]
 
 
 def _unwrapped(node: Node) -> Node:

@@ -1020,6 +1020,238 @@ contract Bottom is Left, Right {
     assert calls["Bottom.g"] == ["Right.g", "Left.f", "Top.f"]
 
 
+def _scala_table(tmp_path: Path, files: dict[str, str]) -> SymbolTable:
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    store = SymbolStore("repo", tmp_path)
+    parsed = [
+        parser.parse_file(path, source, "java" if path.endswith(".java") else "scala")
+        for path, source in files.items()
+    ]
+    store.replace_files([file_symbols(p, chunker.chunk_file(p)) for p in parsed])
+    return store.load()
+
+
+def test_scala_calls_resolve_across_files(tmp_path: Path) -> None:
+    table = _scala_table(
+        tmp_path,
+        {
+            "src/acme/core/User.scala": (
+                "package acme.core\n"
+                "case class User(name: String)\n"
+                "object User {\n"
+                "  def parse(s: String): User = new User(s)\n"
+                "}\n"
+            ),
+            "src/other/User.scala": "package other\nclass User\n",
+            "src/acme/app/Main.scala": (
+                "package acme.app\n"
+                "import acme.core.User\n"
+                "import scala.concurrent.Future\n"
+                "object Main {\n"
+                '  def make() = User("a")\n'
+                '  def read() = User.parse("a")\n'
+                "  def wait() = Future(1)\n"
+                "  def all() = make()\n"
+                "}\n"
+            ),
+            "src/other/Future.scala": "package other\nclass Future\n",
+        },
+    )
+    main = "src/acme/app/Main.scala"
+
+    def target(name: str) -> tuple[str, str] | None:
+        found = table.resolve(_ref(table, main, name))  # type: ignore[arg-type]
+        return (found.file, found.qualified_name) if found else None
+
+    # The import decides which User, and its companion object doesn't make it ambiguous.
+    assert target("User") == ("src/acme/core/User.scala", "User")
+    assert target("parse") == ("src/acme/core/User.scala", "User.parse")
+    assert target("make") == (main, "Main.make")
+    assert target("Future") is None  # the standard library's
+
+
+def test_scala_standard_methods_are_not_linked_to_a_lone_definition(tmp_path: Path) -> None:
+    table = _scala_table(
+        tmp_path,
+        {
+            "Settings.scala": "class Settings {\n  def getOrElse(k: String) = k\n}\n",
+            "a.sc": 'def f(o: Option[Int]) = o.getOrElse("x")\n',
+            "b.sc": 'def g(settings: Settings) = settings.getOrElse("x")\n',
+        },
+    )
+    assert table.resolve(_ref(table, "a.sc", "getOrElse")) is None  # type: ignore[arg-type]
+    found = table.resolve(_ref(table, "b.sc", "getOrElse"))  # type: ignore[arg-type]
+    assert found is not None and found.file == "Settings.scala"
+
+
+def test_scala_local_functions_are_only_visible_where_they_are(tmp_path: Path) -> None:
+    table = _scala_table(
+        tmp_path,
+        {
+            "a.scala": (
+                "object A {\n"
+                "  def spawn() = {\n"
+                "    def convert(x: Int) = x\n"
+                "    convert(1)\n"
+                "  }\n"
+                "}\n"
+            ),
+            "b.scala": "object B {\n  def go(path: Path) = path.convert(1)\n}\n",
+            "c.scala": "object C {\n  def go(convert: Int => Int) = convert(1)\n}\n",
+        },
+    )
+    found = table.resolve(_ref(table, "a.scala", "convert"))  # type: ignore[arg-type]
+    assert found is not None and found.qualified_name == "A.spawn.convert"
+    assert table.resolve(_ref(table, "b.scala", "convert")) is None  # type: ignore[arg-type]
+    assert table.resolve(_ref(table, "c.scala", "convert")) is None  # type: ignore[arg-type]
+
+
+FEN = "core/src/main/scala/format/Fen.scala"
+SCALA_PACKAGES = {
+    FEN: (
+        "package chess\npackage format\n"
+        "object FullFen {\n  def clean(s: String) = s\n}\n"
+        "class Reader\n"
+    ),
+    "core/src/main/scala/other.scala": "package other\nclass Reader\nclass FullFen\n",
+    "core/src/main/scala/syntax.scala": (
+        "package chess\npackage object syntax {\n  def show(s: String) = s\n}\n"
+    ),
+    "core/src/main/scala/concurrent/Future.scala": "package chess.concurrent\nclass Future\n",
+    "core/src/main/java/chess/Clock.java": "package chess;\nclass Clock { static void tick() {} }\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("header", "call", "expected"),
+    [
+        ("import chess.format.FullFen", "FullFen.clean(s)", f"{FEN}:FullFen.clean"),
+        ("import chess.format.Reader", "new Reader(s)", f"{FEN}:Reader"),
+        ("import chess.format.{Reader => R}", "new R(s)", None),  # a known limit
+        ("import chess.format.{FullFen => Full}", "Full.clean(s)", f"{FEN}:FullFen.clean"),
+        ("import chess.format.FullFen.clean", "clean(s)", f"{FEN}:FullFen.clean"),
+        ("package chess\nimport format.Reader", "new Reader(s)", f"{FEN}:Reader"),
+        ("package chess.app\nimport format.Reader", "new Reader(s)", None),  # not in `chess`
+        ("import other.Reader", "new Reader(s)", "core/src/main/scala/other.scala:Reader"),
+        ("import chess.syntax.show", "show(s)", "core/src/main/scala/syntax.scala:syntax.show"),
+        ("import chess.Clock", "Clock.tick()", "core/src/main/java/chess/Clock.java:Clock.tick"),
+        # The standard library's, though a folder here is called `scala/concurrent`.
+        ("import scala.concurrent.Future", "new Future(s)", None),
+        ("package chess\nimport scala.concurrent.Future", "new Future(s)", None),
+    ],
+)
+def test_scala_imports_follow_packages_not_folders(
+    tmp_path: Path, header: str, call: str, expected: str | None
+) -> None:
+    source = f"{header}\nobject Main {{\n  def go(s: String) = {call}\n}}\n"
+    table = _scala_table(tmp_path, {**SCALA_PACKAGES, "app/Main.scala": source})
+    (ref,) = (r for r in table.refs if r.file == "app/Main.scala")
+    found = table.resolve(ref)
+    assert (found and f"{found.file}:{found.qualified_name}") == expected
+
+
+@pytest.mark.parametrize("companion_first", [False, True])
+@pytest.mark.parametrize(
+    "written", ["class Fen", "trait Fen", "enum Fen:\n  case A", "opaque type Fen = String"]
+)
+def test_scala_types_and_their_companion_objects_are_one_definition(
+    tmp_path: Path, written: str, companion_first: bool
+) -> None:
+    parts = [written, "object Fen:\n  def apply(s: String): Fen = make(s)"]
+    if companion_first:
+        parts.reverse()
+    files = {
+        "Fen.scala": "package chess\n" + "\n".join(parts) + "\n",
+        "app/Main.scala": "package chess\nobject Main:\n  def go(s: String) = Fen(s)\n",
+    }
+    table = _scala_table(tmp_path, files)
+    found = table.resolve(_ref(table, "app/Main.scala", "Fen"))  # type: ignore[arg-type]
+    assert found is not None and (found.file, found.start) == ("Fen.scala", 2)
+    # Another type of that name, in another file, is still another definition.
+    table = _scala_table(tmp_path, {"other/Fen.scala": "package other\ntrait Fen\n"})
+    assert table.resolve(_ref(table, "app/Main.scala", "Fen")) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("files", "source", "expected"),
+    [
+        # Every Scala file has a `Left`, so another one must be in scope.
+        ({"a.scala": "package a\nobject Ior {\n  class Left\n}\n"}, "package b", None),
+        ({"a.scala": "package a\nobject Ior {\n  class Left\n}\n"}, "package a", None),
+        ({"a.scala": "package a\nclass Left\n"}, "package b", None),
+        ({"a.scala": "package a\nclass Left\n"}, "", None),
+        ({"a/Left.java": "package a;\nclass Left {}\n"}, "package b", None),
+        # In scope: the same package, its package object, an import or the same file.
+        ({"a.scala": "package a\nclass Left\n"}, "package a", "a.scala:Left"),
+        ({"a.scala": "class Left\n"}, "", "a.scala:Left"),
+        ({"a/Left.java": "package a;\nclass Left {}\n"}, "package a", "a/Left.java:Left"),
+        (
+            {"a.scala": "package object a {\n  def Left(n: Int) = n\n}\n"},
+            "package a",
+            "a.scala:a.Left",
+        ),
+        ({"a.scala": "package a\nclass Left\n"}, "import a.Left", "a.scala:Left"),
+        (
+            {"a.scala": "package a\nobject Ior {\n  class Left\n}\n"},
+            "import a.Ior.Left",
+            "a.scala:Ior.Left",
+        ),
+        ({}, "object Ior {\n  class Left\n}", "app/Main.scala:Ior.Left"),
+    ],
+)
+def test_scala_standard_names_only_link_to_what_is_in_scope(
+    tmp_path: Path, files: dict[str, str], source: str, expected: str | None
+) -> None:
+    main = f"{source}\nobject Main {{\n  def go() = Left(1)\n}}\n"
+    table = _scala_table(tmp_path, {**files, "app/Main.scala": main})
+    found = table.resolve(_ref(table, "app/Main.scala", "Left"))  # type: ignore[arg-type]
+    assert (found and f"{found.file}:{found.qualified_name}") == expected
+
+
+def test_scala_names_of_the_project_link_from_any_package(tmp_path: Path) -> None:
+    files = {
+        "a.scala": "package a\nclass Ior\n",
+        "b.scala": "package b\nobject Main {\n  def go() = Ior(1)\n}\n",
+    }
+    table = _scala_table(tmp_path, files)
+    found = table.resolve(_ref(table, "b.scala", "Ior"))  # type: ignore[arg-type]
+    assert found is not None and found.file == "a.scala"
+
+
+def test_scala_types_with_a_companion_object_are_ranked_by_their_uses(tmp_path: Path) -> None:
+    files = {
+        "Form.scala": (
+            "package data\ntrait Form\nobject Form {\n  def single(s: String): Form = make(s)\n}\n"
+        ),
+        "app/Main.scala": (
+            "package app\nimport data.Form\n"
+            'object Main {\n  def a() = Form.single("a")\n  def b() = Form.single("b")\n}\n'
+        ),
+    }
+    incoming = _scala_table(tmp_path, files).incoming()
+    assert incoming[("Form.scala", 2)] == 2  # the trait, which stands for both
+
+
+def test_java_imports_scala_code_by_package(tmp_path: Path) -> None:
+    java = "import chess.format.FullFen;\nclass App { void go() { FullFen.clean(s); } }\n"
+    table = _scala_table(tmp_path, {**SCALA_PACKAGES, "app/App.java": java})
+    found = table.resolve(_ref(table, "app/App.java", "clean"))  # type: ignore[arg-type]
+    assert found is not None and found.file == FEN
+
+
+def test_scala_packages_are_replaced_and_deleted_with_their_file(tmp_path: Path) -> None:
+    _scala_table(tmp_path, {"a.scala": "package old\nclass A\n", "b.scala": "package b\nclass B\n"})
+    table = _scala_table(tmp_path, {"a.scala": "package a\nclass A\n"})
+    assert table.imported_files("old", "A", "c.scala") is None
+    assert table.imported_files("a", "A", "c.scala") == {"a.scala"}
+    store = SymbolStore("repo", tmp_path)
+    store.delete_files(["a.scala"])
+    assert store.load().imported_files("a", "A", "c.scala") is None
+    assert store.load().imported_files("b", "B", "c.scala") == {"b.scala"}
+    store.reset()
+    assert store.load().imported_files("b", "B", "c.scala") is None
+
+
 def _zig_table(tmp_path: Path, files: dict[str, str]) -> SymbolTable:
     parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
     store = SymbolStore("repo", tmp_path)

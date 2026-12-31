@@ -59,7 +59,7 @@ _DESCRIBES = re.compile(
     r"annotation|class|format|pattern|regex|model|ref|version|algorithm|provider|scope|issuer|audience)s?$",
     re.IGNORECASE,
 )
-_QUOTED = r"""(?P<quote>["'`])(?P<value>[^"'`\s]{16,})(?P=quote)"""
+_QUOTED = r"""(?P<quote>["']{3}|["'`])(?P<value>[^"'`\s]{16,})(?P=quote)"""
 _WRAPPERS = (
     r"(?:Some(?:\(\s*|\s+)"
     r"|String::from\(\s*"
@@ -73,7 +73,7 @@ _SECRET_LITERAL = re.compile(
       (?:
         ["']?\]?\s*                                      # "api_key": / config["api_key"] =
         (?::\s*[&*\w][\w.&*<>\[\], |]*?|\s[*\w][\w.*\[\]]*)?   # a type: `: str`, ` string`
-        \s*(?:=>|:=|=|:)\s*{_WRAPPERS}{{0,3}}{_STRING_PREFIX}?
+        \s*(?:=>|->|:=|=|:)\s*{_WRAPPERS}{{0,3}}{_STRING_PREFIX}?
       | ["']\s*,\s*                                      # getenv("API_KEY", "...")
       | ["']\s+to\s+                                     # "password" to "..." (Kotlin)
       | ["']\s+value\s*=\s*                              # <add key="ApiKey" value="..."/>
@@ -113,8 +113,8 @@ _STAND_INS = frozenset(
 # Languages whose values are often written without quotes. In the others, an unquoted value is an
 # expression. An unknown language counts as one of these.
 _CODE = frozenset(
-    "c cpp csharp dart go java javascript kotlin objc ocaml php python ruby rust solidity sql swift "
-    "typescript notebook".split()
+    "c cpp csharp dart go java javascript kotlin objc ocaml php python ruby rust scala "
+    "solidity sql swift typescript notebook".split()
 )
 _WORD_RE = re.compile(r"v?\d{1,4}[a-z]?|[a-z0-9]{1,3}|[A-Za-z]?[a-z]+|[A-Z]+")
 _CAMEL_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")

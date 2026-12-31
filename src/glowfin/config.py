@@ -133,6 +133,7 @@ class IndexConfig(BaseModel):
             "julia",
             "lua",
             "solidity",
+            "scala",
             "zig",
         ]
     )
