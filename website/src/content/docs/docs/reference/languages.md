@@ -33,6 +33,7 @@ extensions are skipped.
 | SQL | `sql` | `.sql` |
 | Dart | `dart` | `.dart` |
 | Perl | `perl` | `.pl`, `.pm` |
+| Julia | `julia` | `.jl` |
 | Lua | `lua` | `.lua` |
 | Solidity | `solidity` | `.sol` |
 | Zig | `zig` | `.zig` |

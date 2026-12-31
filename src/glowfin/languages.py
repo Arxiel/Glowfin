@@ -49,6 +49,7 @@ EXTENSION_LANGUAGES: dict[str, str] = {
     ".dart": "dart",
     ".pl": "perl",
     ".pm": "perl",
+    ".jl": "julia",
     ".lua": "lua",
     ".sol": "solidity",
     ".zig": "zig",

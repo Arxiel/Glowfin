@@ -900,6 +900,60 @@ def test_lookup_finds_a_method_even_with_a_dotted_heading() -> None:
     assert table.lookup("Flask.run") == [method]
 
 
+def test_julia_calls_link_only_to_their_module_and_types_keep_their_calls() -> None:
+    length = DefRow("src/foo.jl", "length", "Base", "function", 1, 1, None)
+    parse = DefRow("src/text.jl", "parse", "", "function", 1, 3, None)
+    helper = DefRow("src/demo.jl", "helper", "Demo", "function", 5, 7, None)
+    foo = DefRow("src/types.jl", "Foo", "", "struct", 1, 4, None)
+    ctor = DefRow("src/types.jl", "Foo", "", "function", 6, 6, None)
+    table = SymbolTable([length, parse, helper, foo, ctor], [], [])
+    # Plain `length(x)` is not `Base.length(f::Foo)`, and `JSON.parse(x)` is not this
+    # repository's `parse`; only a matching module qualifier links.
+    assert table.resolve(RefRow("src/foo.jl", None, "length", "", 10)) is None
+    assert table.resolve(RefRow("src/foo.jl", None, "length", "Base", 10)) == length
+    assert table.resolve(RefRow("src/text.jl", None, "parse", "JSON", 5)) is None
+    assert table.resolve(RefRow("src/demo.jl", None, "helper", "Demo", 20)) == helper
+    # `Foo(1)` constructs the type, even though an outer constructor shares its name.
+    assert table.resolve(RefRow("src/types.jl", None, "Foo", "", 12)) == foo
+
+
+def test_julia_own_module_definitions_link_without_the_module_name() -> None:
+    module = DefRow("src/HTTP.jl", "HTTP", "", "module", 1, 30, None)
+    response = DefRow("src/http/Types.jl", "Response", "", "struct", 1, 4, None)
+    parentcols = DefRow("src/DataFrames.jl", "parentcols", "", "function", 40, 45, None)
+    frames = DefRow("src/DataFrames.jl", "DataFrames", "", "module", 1, 90, None)
+    helper = DefRow("src/HTTP.jl", "serve", "HTTP", "function", 10, 20, None)
+    copy = DefRow("src/base.jl", "copy", "Base", "function", 1, 3, None)
+    table = SymbolTable([module, response, parentcols, frames, helper, copy], [], [])
+    # `module HTTP` includes Types.jl, which never names the module: `HTTP.Response`
+    # still reaches the type defined there without a module, and a plain call from
+    # the included file reaches the main file's `HTTP.serve`.
+    assert table.resolve(RefRow("src/HTTP.jl", None, "Response", "HTTP", 25)) == response
+    assert table.resolve(RefRow("src/DataFrames.jl", None, "DataFrames", "", 95)) == frames
+    assert table.resolve(RefRow("src/http/Types.jl", None, "serve", "", 8)) == helper
+    assert table.resolve(RefRow("src/use.jl", None, "parentcols", "DataFrames", 3)) == parentcols
+    # Inside `Base.copy(a) = copy(a.map)`, the plain `copy` is not the method itself:
+    # `Base` here is a qualifier, not a `module` block in this repository.
+    assert table.resolve(RefRow("src/base.jl", None, "copy", "", 2)) is None
+
+
+def test_julia_bare_calls_reach_only_own_or_main_module_definitions() -> None:
+    http = DefRow("src/HTTP.jl", "HTTP", "", "module", 1, 30, None)
+    serve = DefRow("src/HTTP.jl", "serve", "HTTP", "function", 10, 20, None)
+    websockets = DefRow("WebSockets/WebSockets.jl", "WebSockets", "", "module", 1, 30, None)
+    isready = DefRow("WebSockets/WebSockets.jl", "isready", "WebSockets", "function", 5, 7, None)
+    testselect = DefRow("test/Select.jl", "TestSelect", "", "module", 1, 30, None)
+    fun = DefRow("test/Select.jl", "fun", "TestSelect", "function", 5, 7, None)
+    table = SymbolTable([http, serve, websockets, isready, testselect, fun], [], [])
+    # From a file in the HTTP package (which defines no module itself), a bare call
+    # reaches the package's main module HTTP, not WebSockets or a test module.
+    assert table.resolve(RefRow("src/http/Types.jl", None, "serve", "", 8)) == serve
+    assert table.resolve(RefRow("src/http/Types.jl", None, "isready", "", 8)) is None
+    assert table.resolve(RefRow("test/other.jl", None, "fun", "", 8)) is None
+    # A file that defines its own module reaches that module's definitions.
+    assert table.resolve(RefRow("test/Select.jl", None, "fun", "", 9)) == fun
+
+
 def test_lookup_puts_the_exact_full_name_first() -> None:
     other = DefRow("lib/Mojo/Server/PSGI.pm", "run", "Mojo.Server.PSGI", "function", 1, 3, None)
     exact = DefRow(
@@ -908,6 +962,15 @@ def test_lookup_puts_the_exact_full_name_first() -> None:
     table = SymbolTable([other, exact], [], [])
     # Both match the last container part; the exact full name comes first.
     assert table.lookup("Mojolicious::Command::psgi::run") == [exact, other]
+
+
+def test_julia_bare_calls_do_not_reach_qualified_definitions_under_own_module() -> None:
+    tables = DefRow("test/tables.jl", "TestTables", "", "module", 1, 30, None)
+    size = DefRow("test/tables.jl", "size", "TestTables.Base", "function", 5, 7, None)
+    table = SymbolTable([tables, size], [], [])
+    # `TestTables.Base` starts with this file's module name, but `Base` is a
+    # qualifier, not a module block: `size(df)` here is not that method.
+    assert table.resolve(RefRow("test/tables.jl", None, "size", "", 12)) is None
 
 
 def test_solidity_calls_link_only_to_a_known_contract() -> None:
