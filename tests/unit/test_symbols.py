@@ -1511,3 +1511,34 @@ fn run() void {
     table = _zig_table(tmp_path, {"main.zig": main, "u.zig": "pub fn init() void {}\n"})
 
     assert ("init", "u.zig:init") not in _zig_calls(table, "main.zig")
+
+
+@pytest.mark.parametrize(
+    ("files", "statement", "expected"),
+    [
+        (["pkg/__init__.py", "pkg/logging.py"], "import logging", None),
+        (["pkg/__init__.py", "pkg/logging.py"], "from pkg import logging", "pkg/logging.py"),
+        (["pkg/__init__.py", "pkg/logging/__init__.py"], "import logging", None),
+        (["scripts/logging.py"], "import logging", "scripts/logging.py"),
+        (["src/logging/__init__.py"], "import logging", "src/logging/__init__.py"),
+    ],
+)
+def test_python_standard_library_imports_are_not_repository_files(
+    tmp_path: Path, files: list[str], statement: str, expected: str | None
+) -> None:
+    sources = dict.fromkeys(files, "")
+    sources[files[-1]] = "def getLogger(name):\n    return name\n"
+    sources["pkg/app.py"] = f'{statement}\n\nlog = logging.getLogger("x")\n'
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    store = SymbolStore("repo", tmp_path)
+    facts = []
+    for path, source in sources.items():
+        parsed = parser.parse_file(path, source, "python")
+        facts.append(file_symbols(parsed, chunker.chunk_file(parsed)))
+    store.replace_files(facts)
+
+    edges = store.load().file_edges()
+
+    assert {target for source, target in edges if source == "pkg/app.py"} == (
+        {expected} if expected else set()
+    )

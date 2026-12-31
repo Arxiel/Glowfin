@@ -20,6 +20,7 @@ from __future__ import annotations
 import posixpath
 import re
 import sqlite3
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -50,6 +51,8 @@ CREATE TABLE IF NOT EXISTS opens (
 CREATE INDEX IF NOT EXISTS idx_opens_file ON opens(file);
 CREATE TABLE IF NOT EXISTS packages (file TEXT NOT NULL, name TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_packages_file ON packages(file);
+CREATE TABLE IF NOT EXISTS inits (file TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_inits_file ON inits(file);
 """
 
 _SELF_NAMES = frozenset({"self", "this", "cls", "super", "static", "Self"})
@@ -284,13 +287,13 @@ class SymbolStore:
 
     def reset(self) -> None:
         with self._connect() as conn:
-            for table in ("defs", "refs", "imports", "opens", "packages"):
+            for table in ("defs", "refs", "imports", "opens", "packages", "inits"):
                 conn.execute(f"DELETE FROM {table}")  # noqa: S608
 
     def delete_files(self, paths: Iterable[str]) -> None:
         rows = [(p,) for p in paths]
         with self._connect() as conn:
-            for table in ("defs", "refs", "imports", "opens", "packages"):
+            for table in ("defs", "refs", "imports", "opens", "packages", "inits"):
                 conn.executemany(f"DELETE FROM {table} WHERE file = ?", rows)  # noqa: S608
 
     def replace_files(self, files: list[FileSymbols]) -> None:
@@ -321,6 +324,10 @@ class SymbolStore:
                 "INSERT INTO packages VALUES (?, ?)",
                 [(f.path, package) for f in files for package in f.packages],
             )
+            conn.executemany(
+                "INSERT INTO inits VALUES (?)",
+                [(f.path,) for f in files if posixpath.basename(f.path) == "__init__.py"],
+            )
 
     def load(self) -> SymbolTable:
         with self._connect() as conn:
@@ -329,7 +336,8 @@ class SymbolStore:
             imports = list(conn.execute("SELECT file, name, module, original FROM imports"))
             opens = list(conn.execute("SELECT * FROM opens"))
             packages = list(conn.execute("SELECT file, name FROM packages"))
-        return SymbolTable(defs, refs, imports, opens, packages)
+            inits = [file for (file,) in conn.execute("SELECT file FROM inits")]
+        return SymbolTable(defs, refs, imports, opens, packages, inits)
 
 
 class SymbolTable:
@@ -342,6 +350,7 @@ class SymbolTable:
         imports: Iterable[tuple[str, str, str, str]],
         opens: Iterable[tuple[str, str, int, int]] = (),
         packages: Iterable[tuple[str, str]] = (),
+        inits: Iterable[str] = (),
     ) -> None:
         self.defs = defs
         self.refs = refs
@@ -386,6 +395,7 @@ class SymbolTable:
             self._packages_of[file].append(package)
             self._files_in_package[package].add(file)
         self.files = {d.file for d in defs} | {r.file for r in refs} | set(self.imports)
+        self.files.update(inits)
         self._dirs: dict[str, list[str]] = defaultdict(list)
         for f in self.files:
             self._dirs[posixpath.dirname(f)].append(f)
@@ -1023,7 +1033,25 @@ class SymbolTable:
             name = parts[1] if module.startswith("@") and len(parts) > 1 else parts[0]
         else:
             name = module.split(".", 1)[0]
+            if name in sys.stdlib_module_names:
+                return not self._imports_by_name(name)
         return name not in self._package_names
+
+    def _imports_by_name(self, name: str) -> bool:
+        """Whether the repository has a Python module or package that ``name`` alone can import:
+        one in a folder that isn't itself a package."""
+        for file in self.files:
+            folder, base = posixpath.split(file)
+            if base == "__init__.py":
+                folder, base = posixpath.split(folder)
+            elif not base.endswith(".py"):
+                continue
+            if (
+                posixpath.splitext(base)[0] == name
+                and posixpath.join(folder, "__init__.py") not in self.files
+            ):
+                return True
+        return False
 
     def _go_roots(self) -> list[str]:
         """This repository's Go module paths, learned from its imports: the prefix that most
